@@ -35,6 +35,9 @@ FORBIDDEN_FUNCS: frozenset[str] = frozenset(
     }
 )
 
+# Only non-blocking read hints are allowed on whitelisted views.
+ALLOWED_TABLE_HINTS: frozenset[str] = frozenset({"NOLOCK", "READUNCOMMITTED"})
+
 # 允许作为查询根的节点：Select 或集合运算（Union/Except/Intersect）
 SET_OPERATIONS: tuple[type[exp.Expression], ...] = (
     exp.Union,
@@ -120,6 +123,32 @@ def find_forbidden_funcs(ast: exp.Expression) -> list[str]:
         if fname in FORBIDDEN_FUNCS:
             names.append(fname)
     return names
+
+
+def find_forbidden_table_hints(ast: exp.Expression) -> list[str]:
+    """Return table hints outside the read-only allowlist."""
+    found: list[str] = []
+    for hint in ast.find_all(exp.WithTableHint):
+        for expr in hint.expressions:
+            name = (getattr(expr, "name", "") or "").upper()
+            if name not in ALLOWED_TABLE_HINTS:
+                found.append(name or "UNKNOWN")
+    return found
+
+
+def find_table_valued_functions(ast: exp.Expression) -> list[str]:
+    """Return table-valued functions used as FROM/APPLY sources."""
+    found: list[str] = []
+    for lateral in ast.find_all(exp.Lateral):
+        source = lateral.this
+        if isinstance(source, (exp.Subquery, exp.Select, exp.Union, exp.Except, exp.Intersect)):
+            continue
+        name = getattr(source, "name", "") or type(source).__name__
+        found.append(str(name))
+    for table in ast.find_all(exp.Table):
+        if isinstance(table.this, exp.Func):
+            found.append(str(getattr(table.this, "name", "") or type(table.this).__name__))
+    return found
 
 
 def is_cte_reference(table: exp.Table, cte_names: set[str]) -> bool:

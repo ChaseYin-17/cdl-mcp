@@ -38,6 +38,14 @@ def test_missing_config_file_uses_defaults(tmp_path, monkeypatch) -> None:
     assert settings.auth_mode == "none"
 
 
+def test_secret_alias_uppercase_is_rejected_in_config_json(tmp_path, monkeypatch) -> None:
+    cfg = tmp_path / "config.json"
+    cfg.write_text(json.dumps({"SAP_MCP_TOKENS": "a:" + "0" * 64}))
+    monkeypatch.setenv("SAP_MCP_CONFIG", str(cfg))
+    with pytest.raises(ValueError, match="sap_mcp_tokens"):
+        load_config_file()
+
+
 def test_secrets_from_env_still_work(tmp_path, monkeypatch) -> None:
     cfg = tmp_path / "config.json"
     cfg.write_text(json.dumps({"port": 8090}))

@@ -9,6 +9,8 @@ evidence structure is required.
 - `POST /mcp` — MCP Streamable HTTP endpoint (no token required by default)
 - `GET /health` — health probe (200 when SAP is reachable, 503 when degraded)
 - `GET /-/healthy` — health probe alias for platform/Docker/K8s checks (200 / 503)
+  Health probes are cached for `HEALTH_CACHE_TTL_S` (default 5s) and rate-limited
+  per client by `HEALTH_RATE_LIMIT_PER_MINUTE` (default 120).
 
 Tools (strict allowlist):
 `search_schema`, `get_metric`, `resolve_values`, `run_sql`.
@@ -106,8 +108,10 @@ async with (
 
 ### Tool result contract
 
-- Success: `CallToolResult.structured_content` is the primary JSON payload
-  (same JSON text also in `content[0].text` for clients without structured output).
+- Success: `CallToolResult.structured_content` is the primary JSON payload.
+  For small results the same JSON text is also in `content[0].text`; large
+  `run_sql` results put a compact summary in `content[0].text` and full rows only
+  in `structured_content` to avoid duplicating the payload.
 - `run_sql` returns: `columns[{name,type}]`, `rows`, `total_rows`, `returned_rows`,
   `truncated`, `duration_ms`, optional `executed_sql` (configurable).
 - Arguments: `search_schema(query,limit?)`, `get_metric(names[])`,
@@ -150,6 +154,7 @@ async with (
 ```bash
 cd sapmcp
 uv sync
-uv run pytest -q
-uv run ruff check app tests
+uv run pytest -q                    # unit tests; integration tests excluded by default
+uv run pytest tests/integration -m integration  # requires SAP connection config
+uv run ruff check .
 ```

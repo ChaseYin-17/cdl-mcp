@@ -217,3 +217,76 @@ async def test_health_alias_returns_503_when_sap_down(settings, monkeypatch) -> 
     assert response.status_code == 503
     assert response.json()["status"] == "degraded"
     assert response.json()["sap"] is False
+
+async def test_health_probe_is_cached_within_ttl(settings, monkeypatch) -> None:
+    import httpx
+
+    import app.server as server_mod
+    from app.main import create_app
+
+    calls = {"n": 0}
+
+    async def fake_probe(_settings):
+        calls["n"] += 1
+        return True, 1
+
+    monkeypatch.setattr(server_mod, "probe_connection", fake_probe)
+    app = create_app(settings.model_copy(update={"health_cache_ttl_s": 60.0}))
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://test"
+    ) as client:
+        first = await client.get("/-/healthy")
+        second = await client.get("/-/healthy")
+
+    assert first.status_code == 200
+    assert second.status_code == 200
+    assert calls["n"] == 1
+
+
+async def test_health_probe_is_rate_limited(settings, monkeypatch) -> None:
+    import httpx
+
+    import app.server as server_mod
+    from app.main import create_app
+
+    calls = {"n": 0}
+
+    async def fake_probe(_settings):
+        calls["n"] += 1
+        return True, 1
+
+    monkeypatch.setattr(server_mod, "probe_connection", fake_probe)
+    app = create_app(
+        settings.model_copy(
+            update={"health_cache_ttl_s": 0.0, "health_rate_limit_per_minute": 1}
+        )
+    )
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://test"
+    ) as client:
+        first = await client.get("/-/healthy")
+        second = await client.get("/-/healthy")
+
+    assert first.status_code == 200
+    assert second.status_code == 429
+    assert second.json()["status"] == "rate_limited"
+    assert second.headers.get("retry-after") == "60"
+    assert calls["n"] == 1
+
+
+def test_large_run_sql_result_uses_compact_text_content() -> None:
+    from app.server import _sql_tool_result
+
+    payload = {
+        "columns": [{"name": "x", "type": "string"}],
+        "rows": [["x" * 70_000]],
+        "total_rows": 1,
+        "returned_rows": 1,
+        "truncated": False,
+        "duration_ms": 1,
+    }
+    result = _sql_tool_result(payload)
+    assert result.structured_content == payload
+    text = result.content[0].text
+    assert "returned_rows" in text
+    assert len(text.encode("utf-8")) < 1000

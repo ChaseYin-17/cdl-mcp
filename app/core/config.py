@@ -37,7 +37,8 @@ def load_config_file() -> dict[str, Any]:
         raise ValueError(f"配置文件不是合法 JSON：{path}：{exc}") from exc
     if not isinstance(raw, dict):
         raise ValueError(f"配置文件顶层必须是对象：{path}")
-    secret_keys = sorted(_SECRET_FIELDS & set(raw))
+    raw_keys = {str(key).strip().lower() for key in raw}
+    secret_keys = sorted(_SECRET_FIELDS & raw_keys)
     if secret_keys:
         raise ValueError(
             f"{path} 不允许包含密钥字段 {secret_keys}；"
@@ -70,6 +71,8 @@ class AppSettings(BaseSettings):
     port: int = 8090
     mcp_path: str = "/mcp"
     health_path: str = "/health"
+    health_cache_ttl_s: float = 5.0
+    health_rate_limit_per_minute: int = 120
 
     # Default none: no token required; protect network exposure at the deployment
     # layer. Enable bearer only when token auth is needed; mTLS/TLS still
@@ -135,7 +138,7 @@ class AppSettings(BaseSettings):
             caller, digest = item.split(":", 1)
             caller = caller.strip()
             digest = digest.strip().lower()
-            if caller and len(digest) == 64:
+            if caller and len(digest) == 64 and all(c in "0123456789abcdef" for c in digest):
                 out[caller] = digest
         return out
 

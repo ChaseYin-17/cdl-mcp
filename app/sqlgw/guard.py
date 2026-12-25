@@ -81,6 +81,22 @@ def check_read_only(ast: exp.Expression) -> None:
     if funcs:
         raise GuardError("FORBIDDEN_FUNC", f"禁止调用函数：{'、'.join(sorted(set(funcs)))}")
 
+    hints = ast_utils.find_forbidden_table_hints(ast)
+    if hints:
+        raise GuardError(
+            "FORBIDDEN_TABLE_HINT",
+            f"禁止使用表提示：{'、'.join(sorted(set(hints)))}",
+            hint="仅允许 WITH (NOLOCK) 或 READUNCOMMITTED",
+        )
+
+    tvfs = ast_utils.find_table_valued_functions(ast)
+    if tvfs:
+        raise GuardError(
+            "FORBIDDEN_TABLE_FUNCTION",
+            f"禁止在 FROM/APPLY 中调用表值函数：{'、'.join(sorted(set(tvfs)))}",
+            hint="只能查询白名单视图或 CTE",
+        )
+
 
 def check_whitelist(ast: exp.Expression, allowed_views: set[str], allowed_db: str) -> tuple[str, ...]:
     """所有物理表必须在白名单内，且不得跨库。"""

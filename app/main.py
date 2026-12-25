@@ -8,7 +8,7 @@ from contextlib import asynccontextmanager, suppress
 
 from mcp.server.transport_security import TransportSecuritySettings
 
-from app.core.concurrency import init_thread_limiter
+from app.core.concurrency import init_sql_limiter, init_thread_limiter
 from app.core.config import AppSettings, get_settings
 from app.core.logging import configure_logging, get_logger
 from app.semantic.registry import load_registry
@@ -50,7 +50,8 @@ async def _build_value_index(settings: AppSettings) -> None:
 def create_app(settings: AppSettings | None = None):
     settings = settings or get_settings()
     configure_logging(settings.log_level)
-    registry = load_registry(settings.semantic_dir)
+    init_sql_limiter(settings)
+    registry = load_registry(settings.semantic_dir, allowed_views=settings.allowed_views)
     server = build_mcp_server(settings, registry)
 
     max_request_body_size = max(4_194_304, settings.result_max_bytes * 2)

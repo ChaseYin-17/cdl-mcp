@@ -115,7 +115,7 @@ async def run_sql(
     )
 
     try:
-        guarded = guard_sql(sql, settings=run_settings)
+        guarded = guard_sql(sql, settings=run_settings, question=purpose)
     except GuardError as exc:
         logger.info("sql_blocked", code=exc.code, sql=sql[:200])
         return ToolOutcome({**exc.to_tool_error(), "blocked": True}, is_error=True)

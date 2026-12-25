@@ -2,18 +2,20 @@
 
 from __future__ import annotations
 
+import asyncio
 import contextlib
 import json
 import time
 import uuid
 from collections import defaultdict, deque
 from datetime import datetime
-from typing import Any
+from typing import Annotated, Any
 from zoneinfo import ZoneInfo
 
 from mcp.server.mcpserver import MCPServer
 from mcp.server.mcpserver.exceptions import ToolError
-from mcp.types import ToolAnnotations
+from mcp.types import CallToolResult, TextContent, ToolAnnotations
+from pydantic import Field
 from starlette.requests import Request
 from starlette.responses import JSONResponse, Response
 
@@ -21,7 +23,7 @@ from app import tools
 from app.capabilities.sap.query import probe_connection
 from app.core.config import AppSettings
 from app.core.logging import get_logger
-from app.semantic.registry import SemanticRegistry
+from app.semantic.registry import SemanticRegistry, format_metric_formula
 
 logger = get_logger(__name__)
 
@@ -49,7 +51,7 @@ def _catalog_payload(settings: AppSettings, registry: SemanticRegistry) -> dict:
                 "name": m.name,
                 "display_name": m.display_name,
                 "description": m.description,
-                "formula": m.formula,
+                "formula": format_metric_formula(m.formula, today=today),
                 "dimensions": list(getattr(m, "dimensions", []) or []),
                 "caveats": list(getattr(m, "caveats", []) or []),
                 "unit": getattr(m, "unit", ""),
@@ -76,6 +78,71 @@ def _raise_if_error(outcome: tools.ToolOutcome) -> dict:
         raise ToolError(json.dumps(payload, ensure_ascii=False))
     return outcome.payload
 
+_LARGE_RESULT_TEXT_LIMIT = 64 * 1024
+
+
+def _sql_tool_result(payload: dict[str, Any]) -> CallToolResult:
+    """Keep large run_sql results out of the duplicated text content."""
+    full_text = json.dumps(payload, ensure_ascii=False, default=str)
+    if len(full_text.encode("utf-8")) <= _LARGE_RESULT_TEXT_LIMIT:
+        content = [TextContent(type="text", text=full_text)]
+    else:
+        summary = {
+            "columns": [c.get("name") for c in payload.get("columns", [])],
+            "returned_rows": payload.get("returned_rows"),
+            "total_rows": payload.get("total_rows"),
+            "truncated": payload.get("truncated"),
+            "duration_ms": payload.get("duration_ms"),
+            "note": "结果较大，完整 rows 见 structuredContent",
+        }
+        content = [TextContent(type="text", text=json.dumps(summary, ensure_ascii=False))]
+    return CallToolResult(content=content, structured_content=payload)
+
+
+class _HealthCache:
+    def __init__(self, ttl_s: float):
+        self._ttl_s = ttl_s
+        self._value: tuple[bool, int, float] | None = None
+        self._lock = asyncio.Lock()
+
+    async def get(self, probe) -> tuple[bool, int]:
+        now = time.monotonic()
+        if self._value is not None and self._ttl_s > 0:
+            ok, latency, stamp = self._value
+            if now - stamp < self._ttl_s:
+                return ok, latency
+        async with self._lock:
+            now = time.monotonic()
+            if self._value is not None and self._ttl_s > 0:
+                ok, latency, stamp = self._value
+                if now - stamp < self._ttl_s:
+                    return ok, latency
+            ok, latency = await probe()
+            self._value = (ok, latency, time.monotonic())
+            return ok, latency
+
+
+class _HealthRateLimiter:
+    def __init__(self, limit_per_minute: int):
+        self._limit = limit_per_minute
+        self._hits: dict[str, deque[float]] = defaultdict(deque)
+
+    def allow(self, key: str) -> bool:
+        if self._limit <= 0:
+            return True
+        now = time.monotonic()
+        if len(self._hits) > 1024:
+            stale = [k for k, v in self._hits.items() if not v or now - v[-1] > 60]
+            for k in stale:
+                self._hits.pop(k, None)
+        window = self._hits[key]
+        while window and now - window[0] > 60:
+            window.popleft()
+        if len(window) >= self._limit:
+            return False
+        window.append(now)
+        return True
+
 
 def build_mcp_server(settings: AppSettings, registry: SemanticRegistry) -> MCPServer:
     server = MCPServer(
@@ -96,7 +163,13 @@ def build_mcp_server(settings: AppSettings, registry: SemanticRegistry) -> MCPSe
         annotations=_READ_ONLY,
         structured_output=True,
     )
-    async def search_schema(query: str = "", limit: int | None = None) -> dict[str, Any]:
+    async def search_schema(
+        query: Annotated[str, Field(description="问题关键词，或视图名如 DPS_WIP；留空列出全部视图概览")] = "",
+        limit: Annotated[
+            int | None,
+            Field(description="最多返回几个视图，默认 3，范围 1-5", ge=1, le=5),
+        ] = None,
+    ) -> dict[str, Any]:
         return _raise_if_error(await tools.search_schema(settings, registry, query, limit))
 
     @server.tool(
@@ -108,7 +181,11 @@ def build_mcp_server(settings: AppSettings, registry: SemanticRegistry) -> MCPSe
         annotations=_READ_ONLY,
         structured_output=True,
     )
-    async def get_metric(names: list[str]) -> dict[str, Any]:
+    async def get_metric(
+        names: Annotated[
+            list[str], Field(description="指标名称或别名，如 ['良率']、['yield_rate']")
+        ],
+    ) -> dict[str, Any]:
         return _raise_if_error(await tools.get_metric(settings, registry, names))
 
     @server.tool(
@@ -120,7 +197,9 @@ def build_mcp_server(settings: AppSettings, registry: SemanticRegistry) -> MCPSe
         annotations=_READ_ONLY,
         structured_output=True,
     )
-    async def resolve_values(text: str) -> dict[str, Any]:
+    async def resolve_values(
+        text: Annotated[str, Field(description="用户原话或其中包含编码/名称的片段")]
+    ) -> dict[str, Any]:
         return _raise_if_error(await tools.resolve_values(settings, registry, text))
 
     @server.tool(
@@ -132,10 +211,19 @@ def build_mcp_server(settings: AppSettings, registry: SemanticRegistry) -> MCPSe
         annotations=_READ_ONLY_OPTIONAL_IDEMPOTENT,
         structured_output=True,
     )
-    async def run_sql(sql: str, purpose: str = "", max_rows: int | None = None) -> dict[str, Any]:
-        return _raise_if_error(
-            await tools.run_sql(settings, sql=sql, purpose=purpose, max_rows=max_rows)
-        )
+    async def run_sql(
+        sql: Annotated[str, Field(description="单条只读 T-SQL SELECT 查询")],
+        purpose: Annotated[str, Field(description="查询目的/对应用户问题，用于日志与问题对齐校验")] = "",
+        max_rows: Annotated[
+            int | None,
+            Field(description="最多返回行数，默认服务上限，不能超过配置上限", ge=1),
+        ] = None,
+    ) -> dict[str, Any]:
+        outcome = await tools.run_sql(settings, sql=sql, purpose=purpose, max_rows=max_rows)
+        if outcome.is_error:
+            return _raise_if_error(outcome)
+        # Return CallToolResult directly so large results don't duplicate full rows in text.
+        return _sql_tool_result(outcome.payload)  # type: ignore[return-value]
 
     @server.resource(
         "sap://semantic/catalog",
@@ -146,8 +234,18 @@ def build_mcp_server(settings: AppSettings, registry: SemanticRegistry) -> MCPSe
     async def semantic_catalog() -> str:
         return json.dumps(_catalog_payload(settings, registry), ensure_ascii=False)
 
-    async def health(_: Request) -> Response:
-        sap_ok, sap_latency_ms = await probe_connection(settings)
+    health_cache = _HealthCache(settings.health_cache_ttl_s)
+    health_limiter = _HealthRateLimiter(settings.health_rate_limit_per_minute)
+
+    async def health(request: Request) -> Response:
+        client = request.client.host if request.client else "unknown"
+        if not health_limiter.allow(client):
+            return JSONResponse(
+                {"status": "rate_limited", "message": "健康检查过于频繁"},
+                status_code=429,
+                headers={"Retry-After": "60"},
+            )
+        sap_ok, sap_latency_ms = await health_cache.get(lambda: probe_connection(settings))
         return JSONResponse(
             {
                 "status": "ok" if sap_ok else "degraded",

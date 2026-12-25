@@ -9,10 +9,13 @@ lookable** 的值做一次库内存在性确认（这是唯一会碰到 SAP 的�
 
 from __future__ import annotations
 
+from datetime import datetime
 from typing import Any
+from zoneinfo import ZoneInfo
 
 from app.capabilities.base import ToolContext, ToolResult, ToolSpec, strict_object
 from app.core.concurrency import run_sql_blocking
+from app.semantic.registry import format_metric_formula
 from app.semantic.values import get_value_index
 
 MAX_ENTITY_LOOKUPS = 5
@@ -152,13 +155,14 @@ class GetMetricTool:
             )
 
         found, missing = ctx.registry.get_metrics([str(n) for n in names])
+        today = datetime.now(ZoneInfo(ctx.settings.business_tz)).strftime("%Y-%m-%d")
         payload: dict[str, Any] = {
             "metrics": [
                 {
                     "name": m.name,
                     "display_name": m.display_name,
                     "description": m.description,
-                    "formula": m.formula,
+                    "formula": format_metric_formula(m.formula, today=today),
                     "unit": m.unit,
                     "based_on": m.based_on,
                     "source_view": m.source_view,

@@ -24,9 +24,29 @@ def enforce_top(ast: exp.Expression, max_rows: int) -> exp.Expression:
     return ast
 
 
+def _literal_int(node: exp.Expression | None) -> int | None:
+    if isinstance(node, exp.Literal) and not node.is_string:
+        try:
+            return int(node.this)
+        except (TypeError, ValueError):
+            return None
+    return None
+
+
 def _apply_top(select: exp.Select, max_rows: int) -> exp.Select:
     existing = select.args.get("limit")
     if existing is None:
+        if select.args.get("offset") is not None:
+            # OFFSET without FETCH is valid T-SQL pagination; cap it with a FETCH.
+            select.set(
+                "limit",
+                exp.Fetch(
+                    direction="NEXT",
+                    count=exp.Literal.number(max_rows),
+                    limit_options=exp.LimitOptions(rows=True),
+                ),
+            )
+            return select
         select.set("limit", exp.Limit(expression=exp.Literal.number(max_rows)))
         return select
 
@@ -35,14 +55,13 @@ def _apply_top(select: exp.Select, max_rows: int) -> exp.Select:
         select.set("limit", exp.Limit(expression=exp.Literal.number(max_rows)))
         return select
 
-    current = None
-    expr = existing.args.get("expression")
-    if isinstance(expr, exp.Literal) and not expr.is_string:
-        try:
-            current = int(expr.this)
-        except (TypeError, ValueError):
-            current = None
+    if isinstance(existing, exp.Fetch):
+        current = _literal_int(existing.args.get("count"))
+        if current is None or current > max_rows:
+            existing.set("count", exp.Literal.number(max_rows))
+        return select
 
+    current = _literal_int(existing.args.get("expression"))
     if current is None or current > max_rows:
         select.set("limit", exp.Limit(expression=exp.Literal.number(max_rows)))
     return select

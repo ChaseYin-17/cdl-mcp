@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import re
+
 from app import tools
 from app.sqlgw.executor import ColumnMeta, QueryResult
 
@@ -29,3 +31,20 @@ async def test_run_sql_pushes_max_rows_into_guard_and_executor(
     assert "TOP 2" in str(seen["sql"])
     assert seen["max_rows"] == 2
     assert settings.mssql_max_rows == 5000
+
+
+async def test_run_sql_uses_purpose_for_question_alignment(settings) -> None:
+    outcome = await tools.run_sql(
+        settings,
+        sql="SELECT * FROM DPS_WIP",
+        purpose="最近 10 条报工",
+    )
+    assert outcome.is_error is True
+    assert outcome.payload["error"] == "ROW_LIMIT_MISMATCH"
+
+
+async def test_get_metric_expands_today_placeholder(settings, registry) -> None:
+    outcome = await tools.get_metric(settings, registry, ["wip_overdue"])
+    formula = outcome.payload["metrics"][0]["formula"]
+    assert ":today" not in formula
+    assert re.search(r"'\d{4}-\d{2}-\d{2}'", formula)

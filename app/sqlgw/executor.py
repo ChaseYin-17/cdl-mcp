@@ -55,8 +55,9 @@ class MssqlPool:
     def __init__(self, settings: AppSettings) -> None:
         self._settings = settings
         self._pool: list[pyodbc.Connection] = []
-        self._max = settings.mssql_pool_max
-        self._lock = threading.Lock()
+        self._max = max(1, settings.mssql_pool_max)
+        self._open = 0
+        self._cond = threading.Condition()
 
     def _connect(self) -> pyodbc.Connection:
         try:
@@ -77,19 +78,33 @@ class MssqlPool:
         return conn
 
     def _borrow(self) -> tuple[pyodbc.Connection, bool]:
-        """取一个连接；返回 (conn, 是否复用)。"""
-        with self._lock:
-            conn = self._pool.pop() if self._pool else None
-        if conn is not None:
-            return conn, True
-        return self._connect(), False
+        """取一个连接；返回 (conn, 是否复用)。活跃+空闲总数不超过 _max。"""
+        with self._cond:
+            while True:
+                if self._pool:
+                    return self._pool.pop(), True
+                if self._open < self._max:
+                    self._open += 1
+                    break
+                self._cond.wait()
+        try:
+            conn = self._connect()
+        except BaseException:
+            with self._cond:
+                self._open -= 1
+                self._cond.notify()
+            raise
+        return conn, False
 
     def _give_back(self, conn: pyodbc.Connection) -> None:
-        """归还连接；超额则直接关掉。检查与 append 在同一把锁内。"""
-        with self._lock:
+        """归还连接；池满则关闭并释放连接名额。"""
+        with self._cond:
             if len(self._pool) < self._max:
                 self._pool.append(conn)
+                self._cond.notify()
                 return
+            self._open -= 1
+            self._cond.notify()
         with contextlib.suppress(Exception):
             conn.close()
 
@@ -98,10 +113,13 @@ class MssqlPool:
         conn, reused = self._borrow()
         try:
             yield conn
-        except Exception:
-            # 出错的连接不放回池里
+        except BaseException:
+            # 出错的连接不放回池里，并释放连接名额
             with contextlib.suppress(Exception):
                 conn.close()
+            with self._cond:
+                self._open -= 1
+                self._cond.notify()
             raise
         else:
             self._give_back(conn)
@@ -110,8 +128,10 @@ class MssqlPool:
                 logger.debug("mssql_connection_opened")
 
     def close_all(self) -> None:
-        with self._lock:
+        with self._cond:
             pool, self._pool = self._pool, []
+            self._open = max(0, self._open - len(pool))
+            self._cond.notify_all()
         for conn in pool:
             with contextlib.suppress(Exception):
                 conn.close()

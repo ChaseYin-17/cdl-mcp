@@ -24,6 +24,23 @@ class TestViewNameLookup:
         assert "Prod_family" in detail
 
 
+class TestDisplayNameMatching:
+    def test_generic_data_does_not_match_all_views(self, semantic_dir):
+        registry = SemanticRegistry.from_directory(semantic_dir)
+        assert registry.search_schema("数据") == []
+        assert registry.search_schema("报表") == []
+
+    def test_chinese_terms_match_intended_views(self, semantic_dir):
+        registry = SemanticRegistry.from_directory(semantic_dir)
+        assert registry.search_schema("耗材")[0].view == "DPS_Consumables"
+        assert registry.search_schema("在制")[0].view == "DPS_WIP"
+
+    def test_scrap_enum_values_are_not_truncated(self, semantic_dir):
+        registry = SemanticRegistry.from_directory(semantic_dir)
+        detail = registry.build_field_detail("DPS_His_confirm", ["scrap_code"])
+        assert "…（共" not in detail
+
+
 class TestEmptyQueryOverview:
     async def test_lists_all_view_summaries(
         self, settings, semantic_dir

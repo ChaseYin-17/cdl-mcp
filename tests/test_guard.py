@@ -68,6 +68,31 @@ class TestReadOnly:
             guard.check_read_only(ast)
         assert ei.value.code == "FORBIDDEN_FUNC"
 
+    def test_blocking_table_hint_rejected(self):
+        ast = guard.parse_single("SELECT * FROM DPS_WIP WITH (TABLOCKX)")
+        with pytest.raises(GuardError) as ei:
+            guard.check_read_only(ast)
+        assert ei.value.code == "FORBIDDEN_TABLE_HINT"
+
+    def test_nolock_table_hint_allowed(self):
+        ast = guard.parse_single("SELECT * FROM DPS_WIP WITH (NOLOCK)")
+        guard.check_read_only(ast)
+
+    def test_apply_table_valued_function_rejected(self):
+        ast = guard.parse_single(
+            "SELECT * FROM DPS_WIP CROSS APPLY sys.fn_xe_file_target_read_file("
+            "'x', NULL, NULL, NULL)"
+        )
+        with pytest.raises(GuardError) as ei:
+            guard.check_read_only(ast)
+        assert ei.value.code == "FORBIDDEN_TABLE_FUNCTION"
+
+    def test_apply_subquery_allowed(self):
+        ast = guard.parse_single(
+            "SELECT * FROM DPS_WIP CROSS APPLY (SELECT TOP 1 * FROM DPS_His_confirm) x"
+        )
+        guard.check_read_only(ast)
+
     def test_empty_sql_rejected(self):
         with pytest.raises(GuardError) as ei:
             guard.parse_single("   ")

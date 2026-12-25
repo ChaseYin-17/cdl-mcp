@@ -46,7 +46,18 @@ DIMENSION_ALIASES: dict[str, tuple[str, ...]] = {
 _SQL_KEYWORDS = {
     "sum", "nullif", "count", "distinct", "from", "where", "cast", "as",
     "date", "today", "abs",
+    "case", "when", "then", "else", "end", "coalesce", "isnull", "null",
+    "over", "partition", "by", "asc", "desc", "and", "or", "not", "in",
+    "is", "like", "between", "exists", "avg", "min", "max", "round",
+    "floor", "ceiling", "try_cast", "try_convert", "convert", "dateadd",
+    "datediff", "iif", "choose", "row_number", "rank", "dense_rank",
+    "first_value", "last_value", "lag", "lead", "group", "having", "order",
+    "select", "on", "join", "left", "right", "inner", "outer", "full",
+    "cross", "apply", "union", "all", "top", "offset", "fetch", "next",
+    "rows", "only", "with",
 }
+
+_MAX_ENUM_DISPLAY = 50
 
 
 @dataclass
@@ -72,7 +83,12 @@ class SemanticRegistry:
     # ------------------------------------------------------------------ 加载
 
     @classmethod
-    def from_directory(cls, directory: Path, version: int = 1) -> SemanticRegistry:
+    def from_directory(
+        cls,
+        directory: Path,
+        version: int = 1,
+        allowed_views: set[str] | None = None,
+    ) -> SemanticRegistry:
         reg = cls(version=version)
         views_dir = directory / "views"
         metrics_dir = directory / "metrics"
@@ -112,6 +128,8 @@ class SemanticRegistry:
 
         reg._validate_metric_sources()
         reg._validate_dimension_mappings()
+        if allowed_views is not None:
+            reg.apply_allowed_views(allowed_views)
         logger.info(
             "semantic_loaded",
             version=version,
@@ -119,6 +137,43 @@ class SemanticRegistry:
             metrics=len(reg.metrics),
         )
         return reg
+
+    def apply_allowed_views(self, allowed_views: set[str]) -> None:
+        """Drop views/metrics that are outside the configured scope_tables."""
+        allowed = {v.lower() for v in allowed_views}
+        removed_views = sorted(set(self.views) - allowed)
+        for key in removed_views:
+            self.views.pop(key, None)
+
+        wo_tables = self._wo_fact_tables() if self.wo_fact_cte else set()
+        kept_metrics: dict[str, MetricDef] = {}
+        removed_metrics: list[str] = []
+        for name, metric in self.metrics.items():
+            if metric.source_view and metric.source_view.lower() not in self.views:
+                removed_metrics.append(name)
+                continue
+            if metric.based_on == "WO_FACT" and not wo_tables.issubset(self.views):
+                removed_metrics.append(name)
+                continue
+            kept_metrics[name] = metric
+        self.metrics = kept_metrics
+
+        aliases: dict[str, str] = {}
+        for name, metric in self.metrics.items():
+            for alias in metric.aliases:
+                aliases.setdefault(alias.lower(), name)
+            aliases.setdefault(metric.name.lower(), name)
+            aliases.setdefault(metric.display_name.lower(), name)
+        self.metric_aliases = aliases
+
+        if removed_views:
+            msg = f"语义层视图不在 scope_tables 中，已过滤: {', '.join(removed_views)}"
+            self.warnings.append(msg)
+            logger.warning("semantic_views_filtered", views=removed_views)
+        if removed_metrics:
+            msg = f"指标依赖的视图不在 scope_tables 中，已过滤: {', '.join(removed_metrics)}"
+            self.warnings.append(msg)
+            logger.warning("semantic_metrics_filtered", metrics=removed_metrics)
 
     def _wo_fact_columns(self) -> set[str]:
         if not self.wo_fact_cte:
@@ -132,6 +187,24 @@ class SemanticRegistry:
             for cte in ast.find_all(exp.CTE)
             for col in cte.this.named_selects
         }
+
+    def _wo_fact_tables(self) -> set[str]:
+        if not self.wo_fact_cte:
+            return set()
+        try:
+            ast = sqlglot.parse_one(self.wo_fact_cte + "\nSELECT 1", read="tsql")
+        except ParseError as exc:
+            raise AppError(ErrorCode.VALIDATION_ERROR, f"WO_FACT_SQL 解析失败: {exc}") from exc
+        ctes = {c.alias_or_name.lower() for c in ast.find_all(exp.CTE) if c.alias_or_name}
+        tables: set[str] = set()
+        for table in ast.find_all(exp.Table):
+            name = (table.name or "").lower()
+            if not name:
+                continue
+            if not table.db and not table.catalog and name in ctes:
+                continue
+            tables.add(name)
+        return tables
 
     def _validate_metric_sources(self) -> None:
         """指标引用的视图必须存在；WO_FACT 指标引用的列必须由 CTE 产出。"""
@@ -164,8 +237,14 @@ class SemanticRegistry:
             formula_tokens = {
                 t.lower() for t in re.findall(r"[A-Za-z_][A-Za-z0-9_]*", metric.formula)
             }
+            formula_calls = {
+                m.group(1).lower()
+                for m in re.finditer(r"([A-Za-z_][A-Za-z0-9_]*)\s*\(", metric.formula)
+            }
             missing_formula = sorted(
-                t for t in formula_tokens - _SQL_KEYWORDS if t not in wo_columns
+                t
+                for t in formula_tokens - _SQL_KEYWORDS - formula_calls
+                if t not in wo_columns
             )
             if missing_formula:
                 raise AppError(
@@ -248,9 +327,7 @@ class SemanticRegistry:
             score = 0.0
             matched: list[ColumnDef] = []
 
-            if view_key in q or view.display_name.lower() in q or any(
-                w in q for w in view.display_name
-            ):
+            if view_key in q or _display_name_matches(view.display_name, q):
                 score += 3.0
             if view.grain and view.grain.lower() in q:
                 score += 1.0
@@ -341,7 +418,11 @@ class SemanticRegistry:
         for col in cols:
             extra = ""
             if col.enums:
-                enums = "、".join(f"{k}={v}" for k, v in list(col.enums.items())[:12])
+                enum_items = list(col.enums.items())
+                shown = enum_items[:_MAX_ENUM_DISPLAY]
+                enums = "、".join(f"{k}={v}" for k, v in shown)
+                if len(enum_items) > len(shown):
+                    enums += f"…（共 {len(enum_items)} 个）"
                 extra = f" 取值：{enums}"
             if col.dirty_values:
                 # 空白值要写得看得见（'' 在提示词里会被忽略成「没有」）
@@ -421,5 +502,36 @@ def _column_aliases(col: ColumnDef) -> tuple[str, ...]:
     return base.get(col.name, ())
 
 
-def load_registry(directory: Path, version: int = 1) -> SemanticRegistry:
-    return SemanticRegistry.from_directory(directory, version=version)
+def format_metric_formula(formula: str, *, today: str) -> str:
+    """Replace date placeholders with concrete business-date literals."""
+    return formula.replace(":today", f"'{today}'")
+
+
+def _display_name_matches(display_name: str, query: str) -> bool:
+    """Match meaningful view-name terms without single-character false positives."""
+    name = display_name.lower().strip()
+    if not name:
+        return False
+    if name in query:
+        return True
+    # "数据" is a generic suffix shared by every view, not a routing signal.
+    cleaned = re.sub(r"数据$", "", name)
+    for part in re.findall(r"[a-z0-9_]+|[\u4e00-\u9fff]+", cleaned):
+        if part.isascii():
+            if len(part) >= 2 and part in query:
+                return True
+        elif len(part) >= 2 and (
+            part in query or any(part[i : i + 2] in query for i in range(len(part) - 1))
+        ):
+            return True
+    return False
+
+
+def load_registry(
+    directory: Path,
+    version: int = 1,
+    allowed_views: set[str] | None = None,
+) -> SemanticRegistry:
+    return SemanticRegistry.from_directory(
+        directory, version=version, allowed_views=allowed_views
+    )

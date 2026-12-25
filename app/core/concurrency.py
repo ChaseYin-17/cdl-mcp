@@ -8,13 +8,25 @@ from typing import Any, TypeVar
 import anyio
 import anyio.to_thread
 
-from app.core.config import get_settings
+from app.core.config import AppSettings, get_settings
 
 T = TypeVar("T")
-_settings = get_settings()
-sql_limiter: anyio.CapacityLimiter = anyio.CapacityLimiter(
-    max(1, min(_settings.mssql_concurrency, _settings.max_concurrent_queries))
-)
+_sql_limiter: anyio.CapacityLimiter | None = None
+
+
+def init_sql_limiter(settings: AppSettings | None = None) -> None:
+    global _sql_limiter
+    settings = settings or get_settings()
+    _sql_limiter = anyio.CapacityLimiter(
+        max(1, min(settings.mssql_concurrency, settings.max_concurrent_queries))
+    )
+
+
+def _get_sql_limiter() -> anyio.CapacityLimiter:
+    global _sql_limiter
+    if _sql_limiter is None:
+        init_sql_limiter()
+    return _sql_limiter
 
 
 def init_thread_limiter(total: int = 40) -> None:
@@ -26,5 +38,5 @@ async def run_blocking(func, /, *args: Any, **kwargs: Any) -> Any:
 
 
 async def run_sql_blocking(func, /, *args: Any, **kwargs: Any) -> Any:
-    async with sql_limiter:
+    async with _get_sql_limiter():
         return await anyio.to_thread.run_sync(functools.partial(func, *args, **kwargs))

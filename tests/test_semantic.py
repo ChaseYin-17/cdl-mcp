@@ -13,6 +13,7 @@ import pytest
 import yaml
 
 from app.core.errors import AppError
+from app.semantic.models import MetricDef
 from app.semantic.registry import SemanticRegistry
 
 
@@ -109,6 +110,24 @@ class TestWoFactCte:
         metrics_file.write_text(yaml.safe_dump(raw, allow_unicode=True, sort_keys=False))
         with pytest.raises(AppError):
             SemanticRegistry.from_directory(dst)
+
+
+def test_metric_formula_sql_functions_and_keywords_are_not_columns(semantic_dir: Path):
+    registry = SemanticRegistry.from_directory(semantic_dir)
+    registry.metrics["__case_test__"] = MetricDef(
+        name="__case_test__",
+        display_name="case test",
+        formula="CASE WHEN SUM(target_q)>0 THEN COALESCE(SUM(final_yield),0) ELSE 0 END",
+        based_on="WO_FACT",
+    )
+    registry._validate_metric_sources()
+
+
+def test_allowed_views_filter_removes_out_of_scope_views_and_metrics(semantic_dir: Path):
+    registry = SemanticRegistry.from_directory(semantic_dir, allowed_views={"dps_wip"})
+    assert set(registry.views) == {"dps_wip"}
+    assert set(registry.metrics) == {"wip_count", "wip_overdue"}
+    assert registry.search_schema("DPS_His_confirm") == []
 
 
 def test_system_prompt_is_generic_for_mcp(semantic_dir: Path):

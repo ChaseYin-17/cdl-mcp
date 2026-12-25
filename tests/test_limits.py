@@ -49,6 +49,26 @@ class TestSimpleSelect:
         assert "TOP 5000" in out
         assert "TIES" not in out
 
+    def test_offset_fetch_preserves_smaller_limit(self):
+        out = _apply(
+            "SELECT * FROM DPS_WIP ORDER BY WO OFFSET 0 ROWS FETCH NEXT 10 ROWS ONLY"
+        )
+        assert "OFFSET 0 ROWS" in out
+        assert "FETCH NEXT 10 ROWS ONLY" in out
+        assert "5000" not in out
+
+    def test_offset_fetch_clamps_larger_limit(self):
+        out = _apply(
+            "SELECT * FROM DPS_WIP ORDER BY WO OFFSET 10 ROWS FETCH NEXT 6000 ROWS ONLY"
+        )
+        assert "OFFSET 10 ROWS" in out
+        assert "FETCH NEXT 5000 ROWS ONLY" in out
+
+    def test_offset_without_fetch_is_capped(self):
+        out = _apply("SELECT * FROM DPS_WIP ORDER BY WO OFFSET 10 ROWS")
+        assert "OFFSET 10 ROWS" in out
+        assert "FETCH NEXT 5000 ROWS ONLY" in out
+
 
 class TestSetOperations:
     def test_union_wrapped(self):
