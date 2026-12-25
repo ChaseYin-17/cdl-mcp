@@ -1,0 +1,237 @@
+# 指标字典 — 口径经历史生产库探查；行数、枚举分布和实测值会变化，必须按当前数据重算
+#
+# ⚠ 关键口径（所有指标共同的前提）：
+#   1. 数量字段是 nvarchar，必须 TRY_CAST(... AS decimal(18,3))
+#   2. Cancel='X' 是同一次报工的重复快照（不是业务状态），合计必须 WHERE Cancel <> 'X'
+#      同类重复还有 machine IN ('Reason for Cancellation','取消原因') 的行，要一并排除
+#   3. Target Q 在工单每一行重复 → 必须按 WO 去重后取 MAX，不能直接 SUM（会成倍放大）
+#   4. Scrap Q / Rework Q 按 (WO, ops) 取 MAX 再跨工序 SUM
+#   5. 末道工序 = MAX(CAST(ops AS INT))，按工单动态判断，不能写死 '2000'
+#   6. Yield Q 是工序累计值，跨工序相加会成倍放大
+#   7. 服务器时钟是 UTC，业务时间是北京时间，相对时间要 DATEADD(HOUR, 8, GETDATE())
+#   口径基于历史探查；具体行数和分布按当前数据实时计算
+#
+# ---------------------------------------------------------------------------
+# 工单级事实 CTE（所有工单级指标的基础，模型应复用此结构）
+# 注意：以下是 CTE 定义，不是完整查询；使用前需追加 SELECT ... FROM wo JOIN ...
+# ---------------------------------------------------------------------------
+
+WO_FACT_SQL: |
+  WITH last_op AS (
+    SELECT WO, MAX(CAST(ops AS INT)) AS lo
+    FROM DPS_His_confirm
+    WHERE Cancel <> 'X'
+      AND machine NOT IN ('Reason for Cancellation', '取消原因')
+    GROUP BY WO
+  ),
+  wo AS (
+    SELECT h.WO,
+           MAX(TRY_CAST(h.[Target Q] AS decimal(18,3))) AS target_q,
+           MIN(h.Prod_family) AS product_family,
+           MIN(h.Product)     AS material,
+           MIN(h.Startdttm)   AS first_start
+    FROM DPS_His_confirm h
+    WHERE h.Cancel <> 'X'
+      AND h.machine NOT IN ('Reason for Cancellation', '取消原因')
+    GROUP BY h.WO
+  ),
+  scrap AS (
+    SELECT WO, SUM(ms) AS total_scrap FROM (
+      SELECT WO, ops, MAX(TRY_CAST([Scrap Q] AS decimal(18,3))) AS ms
+      FROM DPS_His_confirm
+      WHERE Cancel <> 'X'
+        AND machine NOT IN ('Reason for Cancellation', '取消原因')
+      GROUP BY WO, ops
+    ) x GROUP BY WO
+  ),
+  rework AS (
+    SELECT WO, SUM(mr) AS total_rework FROM (
+      SELECT WO, ops, MAX(TRY_CAST([Rework Q] AS decimal(18,3))) AS mr
+      FROM DPS_His_confirm
+      WHERE Cancel <> 'X'
+        AND machine NOT IN ('Reason for Cancellation', '取消原因')
+      GROUP BY WO, ops
+    ) x GROUP BY WO
+  ),
+  final_out AS (
+    SELECT h.WO,
+           MAX(TRY_CAST(h.[Yield Q] AS decimal(18,3))) AS final_yield,
+           MIN(h.Cell) AS cell,
+           MAX(h.Startdttm) AS last_op_start
+    FROM DPS_His_confirm h JOIN last_op k ON k.WO = h.WO
+    WHERE h.Cancel <> 'X'
+      AND h.machine NOT IN ('Reason for Cancellation', '取消原因')
+      AND CAST(h.ops AS INT) = k.lo
+    GROUP BY h.WO
+  )
+
+metrics:
+
+- name: yield_rate
+  display_name: 良率
+  aliases: [合格率, 良品率, 一次合格率, 收得率]
+  category: 质量
+  description: 工单末道工序产出 ÷ 工单计划数量
+  formula: SUM(final_yield) * 1.0 / NULLIF(SUM(target_q), 0)
+  based_on: WO_FACT
+  unit: percent
+  direction: higher_better
+  default_time: {column: first_start, range: last_30_days}
+  grain: [day, week, month]
+  dimensions: ["cell", "product_family", "material"]
+  caveats:
+    ["末道工序用 MAX(CAST(ops AS INT)) 按工单动态判断，不能写死 ops='2000'（只有 Knees _Capacity Proj 的末道是 2000）", "⚠ 不要把行级 SUM([Yield Q]) 当产量：那是工序累计值，跨工序相加会成倍放大，必须按工单取末道工序再 SUM", "⚠ 不要用 SUM([Yield Q]) / SUM([Target Q]) 这种行级口径：分母被按工序重复放大，得出的良率是假的", "分母同理不能直接用行级 SUM([Target Q])，必须先按 WO 去重", "必须排除 Cancel <> 'X'（重复快照）；同时排除 machine IN ('Reason for Cancellation', '取消原因') 的重复标记", "未完工工单（仍在 DPS_WIP）会让良率偏低，分析时应区分\"已完工\"与\"在制\"", "两种口径会给出不同数值（末道产出 vs 每工序都算一次产出），回答时必须说明采用的是哪一种；不要把任何一次实测的具体百分比当答案照抄，必须按当前数据重算"]
+  unverified:
+    - 两种良率口径（末道产出 vs 全工序累加）业务上该用哪个尚未确认；本指标采用末道产出（更接近"成品合格率"）
+  probe_verified: true
+
+- name: scrap_rate
+  display_name: 报废率
+  aliases: [废品率, 不良率, 报废比例]
+  category: 质量
+  description: 累计报废数量 ÷ 计划数量
+  formula: SUM(total_scrap) * 1.0 / NULLIF(SUM(target_q), 0)
+  based_on: WO_FACT
+  unit: percent
+  direction: lower_better
+  default_time: {column: first_start, range: last_30_days}
+  grain: [day, week, month]
+  dimensions: ["cell", "product_family"]
+  caveats:
+    ["报废必须按 (WO, ops) 取 MAX 后再跨工序 SUM", "个别工单会明显放大，所以必须按工序去重", "报废率必须按当前数据实时计算，不要引用历史实测值", "绝大多数报工行的报废为 0，报废集中在少数工序", "做报废原因统计必须同时带 TRY_CAST([Scrap Q] AS decimal(18,3)) > 0，否则空格代码的行会把统计压平", "存在少量报废数量 > 0 但 scrap_code 仍是空格的行，按代码分组时会落成一组空格，不要丢弃", "WO_FACT 是工单级汇总，不保留 scrap_code / ops 明细；如需按报废代码或工序分析报废，必须直接查询 DPS_His_confirm 并重写查询"]
+  probe_verified: true
+
+- name: output_achievement
+  display_name: 计划达成率
+  aliases: [达成率, 完成率, 产出率]
+  category: 生产
+  description: 工单末道工序产出 ÷ 工单计划数量
+  formula: SUM(final_yield) * 1.0 / NULLIF(SUM(target_q), 0)
+  based_on: WO_FACT
+  unit: percent
+  direction: higher_better
+  default_time: {column: first_start, range: last_30_days}
+  grain: [day, week, month]
+  dimensions: [cell, product_family, material]
+  caveats:
+    - 与 yield_rate 公式相同，区别只在业务含义：达成率看计划完成度，良率看质量
+    - 建议只对已完工工单计算；在制工单会导致达成率偏低
+    - 判断完工：该 WO 不在 DPS_WIP 中，或该工单末道工序已有报工
+    - 在制与否需要另一张视图判断，本指标单位置 SQL 无法独立得出
+  probe_verified: true
+
+- name: actual_output
+  display_name: 实际产量
+  aliases: [产量, 产出, 合格产出, 产出数量]
+  category: 生产
+  description: 工单末道工序的合格产出数量（件）
+  formula: SUM(final_yield)
+  based_on: WO_FACT
+  unit: number
+  direction: higher_better
+  default_time: {"column": "last_op_start", "range": "last_30_days"}
+  grain: [day, week, month]
+  dimensions: ["cell", "product_family", "material"]
+  caveats:
+    ["⚠ 不要对 DPS_His_confirm 直接 SUM([Yield Q])：那是工序累计值，跨工序相加会成倍放大，必须取末道工序后按工单 SUM", "必须取每个工单 MAX(CAST(ops AS INT)) 那道工序的产出，再跨工单 SUM", "若需按时间归集，用该工单末道工序的报工时间（last_op_start，即末道工序 Startdttm），不要用首道工序时间", "各工序产出之和是\"工序报工总产量\"，不等于成品最终产量，不能互相替代"]
+  probe_verified: true
+
+- name: planned_output
+  display_name: 计划数量
+  aliases: [计划量, 计划产量]
+  category: 生产
+  description: 工单计划数量（件）
+  formula: SUM(target_q)
+  based_on: WO_FACT
+  unit: number
+  direction: neutral
+  default_time: {column: first_start, range: last_30_days}
+  grain: [day, week, month]
+  dimensions: [cell, product_family, material]
+  caveats:
+    ["⚠⚠ 全库最容易算错的指标：Target Q 在工单每道工序行重复出现（工单内 distinct 恒为 1）", "直接 SUM 行级 Target Q 会得到成倍放大的假数值", "正确写法必须 GROUP BY WO 后 MAX，再外层 SUM", "单工单问题（\"这个工单的计划量多少\"）才直接读原值"]
+  probe_verified: true
+
+- name: rework_rate
+  display_name: 返工率
+  aliases: [返修率]
+  category: 质量
+  description: 返工数量 ÷ 计划数量
+  formula: SUM(total_rework) * 1.0 / NULLIF(SUM(target_q), 0)
+  based_on: WO_FACT
+  unit: percent
+  direction: lower_better
+  default_time: {column: first_start, range: last_30_days}
+  grain: [day, week, month]
+  dimensions: ["cell", "product_family"]
+  caveats:
+    ["返工与报废的去重规则相同：按 (WO, ops) 取 MAX 再汇总", "该指标 SQL 依赖 WO_FACT 里的 rework CTE；缺了它整条 SQL 会报「无效列名」", "WO_FACT 是工单级汇总，不保留 ops 明细；如需按工序分析返工，必须直接查询 DPS_His_confirm 并重写查询"]
+  probe_verified: true
+
+- name: wip_count
+  display_name: 在制工单数
+  aliases: [在制数量, WIP, 在制品, 在制工单]
+  category: 生产
+  description: 当前在制工单数量（快照值）
+  formula: COUNT(DISTINCT WO)
+  source_view: DPS_WIP
+  unit: number
+  direction: neutral
+  default_time: null
+  grain: [snapshot]
+  dimensions: [cell, product_family, material, ops]
+  caveats:
+    ["快照视图，不含历史；\"上个月在制多少\"无法回答", "⚠ Yield_Q 与 sum_scrap 当前为 NULL，不能算在制品产量，也不能当零", "在制工单数是快照值，必须实时查询；不要引用任何历史实测数", "不要用 DPS_His_confirm 的行数替代在制数：报工视图含已完工工单"]
+  probe_verified: true
+
+- name: wip_overdue
+  display_name: 超期在制工单数
+  aliases: [超期工单, 逾期在制]
+  category: 生产
+  description: 计划完工日期已过但仍在制的工单数
+  formula: |
+    COUNT(*) FROM DPS_WIP
+    WHERE Basic_finish_date < CAST(:today AS DATE)
+  source_view: DPS_WIP
+  unit: number
+  direction: lower_better
+  default_time: null
+  grain: [snapshot]
+  dimensions: [cell, product_family, ops]
+  caveats:
+    - 用代码预计算好的绝对日期传入，不要用 GETDATE()（不可复现）
+    - 若一定要写 GETDATE()，先换成北京时间：CAST(DATEADD(HOUR, 8, GETDATE()) AS date)
+    - 服务器时钟是 UTC，直接用 CAST(GETDATE() AS date) 在北京时间 00:00–08:00 会错一天
+  probe_verified: true
+
+- name: consumable_cost
+  display_name: 耗材成本
+  aliases: [耗材费用, 物料消耗成本, 辅料成本]
+  category: 成本
+  description: 耗材领用金额（本币）
+  formula: SUM(ABS([Amount LC])) WHERE MvT='201'
+  source_view: DPS_Consumables
+  unit: currency
+  direction: lower_better
+  default_time: {column: "Posting date", range: last_30_days}
+  grain: [day, month, fy]
+  dimensions: [cost_center, material, fy]
+  caveats:
+    ["⚠ Amount LC 领用为负、退料为正；SUM(ABS()) 得领用总额，-SUM() 得净额（金额必须现算，不要引用历史估值）", "不要直接 SUM() 后当成领用金额，领用和退料会互相抵消", "⚠ \"按车间算耗材\"必须先映射成本中心：本视图只有少数成本中心属于生产车间，其余是辅助部门", "本视图不与其他视图 JOIN（成本中心口径虽能对上少数车间，但行级不可关联到工单）"]
+  probe_verified: true
+
+- name: consumable_qty
+  display_name: 耗材消耗量
+  aliases: [耗材用量, 物料消耗量]
+  category: 成本
+  description: 耗材领用数量
+  formula: SUM(ABS(Quantity)) WHERE MvT='201'
+  source_view: DPS_Consumables
+  unit: number
+  direction: lower_better
+  default_time: {column: "Posting date", range: last_30_days}
+  grain: [day, month, fy]
+  dimensions: [cost_center, material]
+  caveats:
+    ["⚠ 不同物料单位不同（见 BUn：EA/PAA/KG/L/BAG/RO…），跨物料求和无业务意义", "按物料汇总时必须同时带出 BUn；实测每个 Material 只有一个单位"]
+  probe_verified: true

@@ -1,0 +1,26 @@
+# Secrets and local configuration
+.env
+.env.local
+.env.*.local
+*.key
+*.pem
+*.p12
+
+# Python
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+.coverage
+htmlcov/
+
+# Runtime data and logs
+*.db
+*.db-wal
+*.db-shm
+*.log
+logs/

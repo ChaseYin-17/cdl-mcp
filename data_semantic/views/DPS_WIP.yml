@@ -1,0 +1,216 @@
+view: DPS_WIP
+display_name: 在制品（WIP）数据
+description: |
+  每行 = 一个当前在制（尚未完工）的工单，含当前工序、计划日期、最后报工时间、目标产量。
+  用于“现在还有多少单”“卡在哪道工序”“超期未完工”这类问题。
+  ⚠ 快照型视图（不保留历史）：问“上个月在制多少”无法回答。
+  ⚠ 本视图不含累计产量（Yield_Q / sum_scrap 当前为 NULL），产量分析请用 DPS_His_confirm。
+  ⚠ 问“过去做了多少工单/批次”属于 DPS_His_confirm，不能用本视图行数替代。
+grain: 每行一个在制工单（WO 唯一）
+owner: 生产部
+source_note: "口径基于历史生产库探查（2026-12-07）；数据为快照且会变化，必须实时查询（2026-12-25 复核）"
+row_count_at_probe: 4897
+time_range_at_probe: "快照型（无历史）"
+
+columns:
+  - name: Plant
+    display_name: 工厂代码
+    description: 工厂代码，当前只有 CN10
+    type: string
+    role: dimension
+    confidence: high
+    source: 实际数据验证
+
+  - name: WO
+    display_name: 工单号
+    description: "在制工单号，WO 唯一。在制工单数用 COUNT(DISTINCT WO)（本视图 COUNT(*) 等价）"
+    type: string
+    role: key
+    confidence: high
+    source: "实际数据验证（历史探查；统计数字需实时查询）"
+
+  - name: Batch
+    display_name: 批次号
+    description: "与 WO 一一对应（一个工单不会对应多个批次）"
+    type: string
+    role: key
+    confidence: high
+    source: 实际数据验证
+
+  - name: MRP_Controller
+    display_name: ERP产品代号
+    description: >
+      ERP 产品代号（MRP 计划员编码）。
+      ⚠ 本视图列名首字母大写（MRP_Controller），报工视图是小写 c（MRP_controller）。
+    type: string
+    role: dimension
+    confidence: high
+    source: 实际数据验证
+
+  - name: Prod_family
+    display_name: 产品族
+    description: "产品大类（不要假设没有 NULL）"
+    type: string
+    role: dimension
+    confidence: high
+    source: "实际数据验证（历史探查；统计数字需实时查询）"
+
+  - name: Material
+    display_name: 产品料号
+    description: >
+      产品料号，与报工视图的 Product 同义（列名不同），按料号关联两视图时用本列。
+      本视图没有 Routing / Cost_center 列。
+    type: string
+    role: dimension
+    confidence: high
+    source: 实际数据验证
+
+  - name: Target_Q
+    display_name: 目标产量（工单级常量）
+    description: |
+      字符串数字，聚合/比较/排序前必须 TRY_CAST([Target_Q] AS decimal(18,3))。
+      本视图一行一个工单，所以直接 SUM 不会重复计目标（与 DPS_His_confirm 不同）。
+    type: decimal
+    role: measure
+    storage_type: nvarchar(max)
+    value_range: 4 ~ 760
+    confidence: high
+    source: "实际数据验证（历史探查；统计数字需实时查询）"
+
+  - name: Yield_Q
+    display_name: 实际产量（本视图全为空）
+    description: |
+      ❌ 本字段当前数据全为 NULL，不可用于任何分析。
+      不能把 NULL 当作零产量，也不能用报工视图的历史产量冒充“当前在制工单的产量”。
+      需要产量时请查 DPS_His_confirm，或直接用 Target_Q。
+    type: decimal
+    role: measure
+    storage_type: nvarchar(max)
+    is_empty: true
+    confidence: high
+    source: "实际数据验证（历史探查；统计数字需实时查询）"
+
+  - name: sum_scrap
+    display_name: 累计报废（本视图全为空）
+    description: "❌ 本字段当前数据全为 NULL，不能当零或据此判断无报废"
+    type: decimal
+    role: measure
+    storage_type: float
+    is_empty: true
+    confidence: high
+    source: "实际数据验证（历史探查；统计数字需实时查询）"
+
+  - name: ops
+    display_name: 当前工序（工单头指针）
+    description: |
+      4 位零填充字符串，表示 SAP 工单头记录的当前工序指针。
+      ⚠⚠ 它**不等于**“最后报工的工序”：并非所有在制工单都能在报工视图找到，且找到的工单中 ops 与 MAX(ops) 也常不一致。
+      所以不能拿它推断“工单做到了哪道工序”，需要工序级明细请查 DPS_His_confirm。
+      与报工视图的 ops 是同一套编码。
+    type: string
+    role: dimension
+    sort_as: int
+    confidence: high
+    source: "实际数据验证（历史探查；统计数字需实时查询）"
+
+  - name: ops_short_text
+    display_name: 工序简述
+    description: 当前工序的中英文名称（与报工视图 ops_desc 同样的多写法问题）
+    type: string
+    role: dimension
+    confidence: high
+    source: 实际数据验证
+
+  - name: work_center
+    display_name: 工作中心
+    description: "当前工序对应的工作中心。一个 cell 下有多个工作中心（不要假设 Cell 与 work_center 一一对应）。"
+    type: string
+    role: dimension
+    confidence: high
+    source: "实际数据验证（历史探查；统计数字需实时查询）"
+
+  - name: cell
+    display_name: 生产单元/车间
+    description: |
+      当前工序所属生产单元（本视图列名小写 cell，报工是大写 Cell）。
+      ⚠ 本视图的 cell 取值不一定与报工视图完全一致（例如可能不包含报工视图中的 Anodize），不要假设两视图取值集合相同。
+      本视图没有独立的成本中心列。
+    type: string
+    role: dimension
+    confidence: high
+    source: "实际数据验证（历史探查；统计数字需实时查询）"
+
+  - name: last_confirm_date
+    display_name: 最后报工日期
+    description: |
+      最近一次报工的日期，varchar 格式 'YYYY-MM-DD'。
+      ⚠ 脏值：'0000-00-00' 表示尚未进行报工（大量在制工单如此）。
+      按此字段筛选前必须排除 '0000-00-00'，转换用 TRY_CONVERT(date, NULLIF([last_confirm_date], '0000-00-00'))。
+      ⚠ 判断“未报工”以本列为依据，不要只看 last_confirm_time（合法日期下午夜也可能是 '00:00:00'）。
+    type: string
+    role: time
+    storage_type: varchar(100)
+    dirty_values:
+      {"0000-00-00": "尚未报工"}
+    confidence: high
+    source: "实际数据验证（历史探查；统计数字需实时查询）"
+
+  - name: last_confirm_time
+    display_name: 最后报工时间
+    description: >
+      最近一次报工的时间，'HH:MM:SS' 字符串。
+      未报工时配套为 '00:00:00'，但不能仅凭时间为零判断——合法日期下午夜也是 '00:00:00'。
+      必须与 last_confirm_date 一起判断。
+    type: string
+    role: time
+    storage_type: varchar(100)
+    confidence: high
+    source: 实际数据验证
+
+  - name: Basic_start_date
+    display_name: 计划开工日期
+    description: >
+      工单计划开始日期（date 类型，可直接比较、排序、按月汇总）。
+      ⚠ 计划日期可能晚于今天，不能当作数据新鲜度。
+    type: date
+    role: time
+    confidence: high
+    source: 实际数据验证
+
+  - name: Basic_finish_date
+    display_name: 计划完工日期
+    description: |
+      工单计划完工日期（date 类型）。判断超期 = Basic_finish_date < 今天 且仍在本视图。
+      计划日期可能晚于今天，不能作为数据新鲜度。
+      ⚠ “今天”要用北京时间：CAST(DATEADD(HOUR, 8, GETDATE()) AS date)，或直接用代码预计算好的绝对日期。
+    type: date
+    role: time
+    confidence: high
+    source: 实际数据验证
+
+  - name: Actual_release_date
+    display_name: 实际下达日期
+    description: |
+      工单下达日期，'YYYYMMDD' 字符串（8 位无分隔符）。
+      转换用 TRY_CONVERT(date, NULLIF([Actual_release_date], '00000000'), 112)。
+    type: string
+    role: time
+    storage_type: nvarchar(max)
+    confidence: high
+    source: "实际数据验证（历史探查；统计数字需实时查询）"
+
+  - name: Actual_start_date
+    display_name: 实际开工日期
+    description: |
+      工单实际开始生产日期，'YYYYMMDD' 字符串。
+      ⚠ 脏值：'00000000' 表示尚未开工（大量在制工单如此）。
+      转换用 TRY_CONVERT(date, NULLIF([Actual_start_date], '00000000'), 112)。
+      ⚠ 实测有极少数行已报工但本列仍为 '00000000'（上游数据不一致），
+      不要据此推断“没开工却已报工”，也不要拿它去纠正 last_confirm_date。
+    type: string
+    role: time
+    storage_type: nvarchar(max)
+    dirty_values:
+      {"00000000": "尚未开工"}
+    confidence: high
+    source: "实际数据验证（历史探查；统计数字需实时查询）"

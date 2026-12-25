@@ -1,0 +1,317 @@
+view: DPS_His_confirm
+display_name: HHT报工数据
+description: |
+  每行 = 一个工单在某道工序上的一次报工（含分次报工）。产量、良率、报废分析的主表。
+  同一工单同一工序可能有多行（分次报工），按工序聚合后再汇总。
+  一个工单通常跨多个车间和多道工序，不能假设“一个工单属于一个车间”。
+  ⚠ 本视图只记录已发生的报工，不能独立判断当前是否仍在制（在制请查 DPS_WIP）。
+grain: 工单 × 工序 × 报工次数（一行一次报工）
+owner: 生产部
+source_note: "口径基于历史生产库探查（2026-12-07）；行数、枚举分布和日期范围会随数据变化，必须实时查询（2026-12-25 复核）"
+row_count_at_probe: 487749
+time_range_at_probe: "2026-07-01 ~ 2026-12-04（按 Startdttm；探查快照，会变化）"
+
+# 该视图有 4 个组织维度参与行级权限（见 scope.yml）
+columns:
+  - name: Plant
+    display_name: 工厂代码
+    description: 工厂代码，当前数据只有 CN10
+    type: string
+    role: dimension
+    confidence: high
+    source: 实际数据验证
+
+  - name: WO
+    display_name: 工单号
+    description: |
+      生产工单号，12 位数字串（如 '971100763820'），当字符串比较要带引号。
+      与 Batch 一一对应（不要假设一个工单对应多个批次）。
+    type: string
+    role: key
+    confidence: high
+    source: "实际数据验证（历史探查；统计数字需实时查询）"
+
+  - name: Batch
+    display_name: 批次号
+    description: |
+      与工单号一一对应（不要假设一个工单对应多个批次）。
+      ⚠ 格式不统一，实测三种：'D'+8 位数字（多数，如 'D26101897'）、'D'+9 位数字、
+      纯 6 位数字（如 '260634'）。不要用固定长度的 LIKE 或字符串截取解析批次；
+      按批次统计直接对整列 GROUP BY / COUNT(DISTINCT)。
+    type: string
+    role: key
+    confidence: high
+    source: 实际数据验证
+
+  - name: Routing
+    display_name: 工艺路线号
+    description: |
+      产品工艺路线编号，12 位数字串（如 '50008749'）。
+      与 Product 严格一一对应（一条路线对应一个产品）。
+      一条路线可被多个工单复用。
+      ⚠ 按工艺路线筛选一律用本列，不要用 Routing_nbr——那只是版本号。
+    type: string
+    role: dimension
+    confidence: high
+    source: "实际数据验证（历史探查；统计数字需实时查询）"
+
+  - name: Routing_nbr
+    display_name: 工艺路线版本号（不是路线号）
+    description: |
+      路线版本号，只有 '01'~'08' 这几个取值。
+      ⚠ 拿它当工艺路线号筛选会一条都查不到（实测模型就是这么错的）。
+      各版本行数会随数据变化，需要分布请实时聚合，不要引用历史比例。
+    type: string
+    role: dimension
+    enums:
+      {"02": "版本 02", "04": "版本 04", "01": "版本 01", "06": "版本 06", "05": "版本 05", "03": "版本 03", "08": "版本 08"}
+    confidence: high
+    source: 实际数据验证
+
+  - name: MRP_controller
+    display_name: ERP产品代号
+    description: "ERP 产品代号（MRP 计划员编码），如 'DAN' / 'DKQ' / 'DFC'"
+    type: string
+    role: dimension
+    confidence: high
+    source: "实际数据验证（历史探查；统计数字需实时查询）"
+
+  - name: Product
+    display_name: 产品料号
+    description: |
+      产品物料编码（与 DPS_WIP.Material 同义但列名不同）。
+      与 Routing 严格一一对应。
+    type: string
+    role: dimension
+    confidence: high
+    source: 实际数据验证
+
+  - name: Prod_family
+    display_name: 产品族
+    description: |
+      产品大类，存在 NULL 行（不要当“未知产品族”筛选）。
+      常见值：Actis Collared Stem / Attune S Plus Tray / Attune CR Femur
+    type: string
+    role: dimension
+    confidence: high
+    source: "实际数据验证（历史探查；统计数字需实时查询）"
+
+  - name: "Target Q"
+    display_name: 目标产量（工单级常量，不是每行数量）
+    description: |
+      字符串数字，聚合/比较/排序前必须先转数值：TRY_CAST([Target Q] AS decimal(18,3))。
+      ⚠⚠ 同一个工单的每一行都重复写同一个目标产量（工单内 distinct 恒为 1），直接 SUM([Target Q]) 会按工序重复放大，做成良率/达成率/报废率/返工率的分母会得出严重偏低的错误结果。
+      目标只在「工单 × 工序」取一次：按 [WO],[ops] 分组取 MAX([Target Q])，或按 [WO] 取一次。只有问「这个工单的目标产量」时才直接读原值。
+      必须按当前数据现算，不要引用历史实测数字。
+    type: decimal
+    role: measure
+    storage_type: nvarchar(max)
+    value_range: 1 ~ 1000
+    confidence: high
+    source: "实际数据验证（历史探查；统计数字需实时查询）"
+
+  - name: "Yield Q"
+    display_name: 实际产量（工序累计合格数）
+    description: |
+      字符串数字，聚合/比较/排序前必须先转数值：TRY_CAST([Yield Q] AS decimal(18,3))。
+      语义：该工单在该工序的**累计**合格产出（不是本工序新增量）。
+      同一工单同一工序分次报工时各行相加 = 该工序累计产出。
+      ⚠⚠ 不能跨工序相加：SUM 全部行会按工序数成倍放大。要“工单最终产量”必须取该工单 MAX(CAST(ops AS INT)) 那道工序的行。
+      ⚠ 工序推进中出现 Yield 下降是正常的（报废/返工会让它下台阶），不要假设单调不减。
+    type: decimal
+    role: measure
+    storage_type: nvarchar(max)
+    value_range: 0 ~ 1000
+    confidence: high
+    source: "实际数据验证（历史探查；统计数字需实时查询）"
+
+  - name: "Scrap Q"
+    display_name: 报废数量
+    description: |
+      该工序本次报工的报废数量。字符串数字，必须 TRY_CAST(... AS decimal(18,3))。
+      ⚠ 同一工单同一工序的多个报工行会重复记录同一批报废：工序级报废取 MAX，不能 SUM。
+      工单累计报废 = 先按 (WO, ops) 取 MAX，再跨工序 SUM。
+      实测长尾仍会放大（个别工单明显偏高），所以必须按工序去重。
+      ⚠ 绝大多数报工行的报废为 0。
+    type: decimal
+    role: measure
+    storage_type: nvarchar(max)
+    value_range: 0 ~ 22（单行）
+    confidence: high
+    source: "实际数据验证（历史探查；统计数字需实时查询）"
+
+  - name: "Rework Q"
+    display_name: 返工数量
+    description: >
+      该工序本次报工的返工数量（工序级）。与 Scrap Q 同样的去重规则：
+      按 (WO, ops) 取 MAX 再跨工序 SUM。
+    type: decimal
+    role: measure
+    storage_type: nvarchar(max)
+    value_range: 0 ~ 20（单行）
+    confidence: high
+    source: 实际数据验证
+
+  - name: ops
+    display_name: 工序号
+    description: |
+      工序代码，4 位零填充字符串 '0010'–'2000'（全部 LEN=4）。
+      因为零填充，**字典序恰好等于数值序**：可以直接 MIN([ops]) / MAX([ops]) 排序，
+      不必须转整数（转整数也能用，但遇到非数字值会被 TRY_CAST 静默丢行）。
+      ⚠ 没有全局统一的“末道工序”：每个车间的最后工序不同，
+      工单末道工序必须用 MAX(CAST(ops AS INT)) 按工单动态判断，不能写死 '2000'。
+      ⚠ '2000' 是灭菌工序（只在 Knees _Capacity Proj 车间）。
+    type: string
+    role: dimension
+    sort_as: int
+    confidence: high
+    source: "实际数据验证（历史探查；统计数字需实时查询）"
+
+  - name: ops_desc
+    display_name: 工序描述
+    description: |
+      工序中英文名称（中文在前）。⚠ 与 ops 不是一一对应：同一工序码存在多种描述写法（例如 0010 有 "发料 ISSUE MATERIAL" / "发料 ISSUE CASTING" / "发料  Issue Material" 等）。
+      按工序聚合一律只 GROUP BY [ops]，不要把 ops_desc 放进 GROUP BY；要显示描述取 MAX(ops_desc)。
+      ⚠ 全部描述是中文，LIKE 筛选必须写 N'%关键词%'（不加 N 返回 0 行）。
+    type: string
+    role: dimension
+    confidence: high
+    source: "实际数据验证（历史探查；统计数字需实时查询）"
+
+  - name: scrap_code
+    display_name: 报废原因代码
+    description: |
+      报废原因代码，无报废时是单个空格 ' '（不是空字符串、不是 NULL）。
+      做报废原因统计要同时带 TRY_CAST([Scrap Q] AS decimal(18,3)) > 0，
+      否则大量空格行会把统计压平。
+      可能存在少量报废数量 > 0 但代码仍是空格的记录，按代码分组时它们会落成一组空格，不要丢弃。
+    type: string
+    role: status
+    enums:
+      {" ": "无报废", "S001": "原材料缺陷 Material fault", "S002": "外观不良 cosmetic defect", "S003": "尺寸偏差 Dimensional issue", "S031": "多孔涂层缺失/基体可见 Missing/Base metal", "S032": "多孔涂层异色 discoloration", "S020": "多孔涂层凹凸不平 Bumpy or Uneven", "S024": "涂层密度不均匀 Uneven coating density", "S004": "激光打标缺陷 Laser Marking Fault", "S033": "珠子损伤 beads damaged", "S006": "用于测试或验证 for test or validation", "S011": "其他 other", "S029": "多孔涂层分离 Lifted/Separated", "0001": "原材料缺陷 Material fault（旧代码，与 S001 重复）", "S019": "多孔涂层爆裂 Blowout/Exploding Poro", "S021": "多孔涂层呈干裂泥地外观/裂纹 Crazy Paving", "S028": "过烧结,孔隙度不够 Over-sintered", "S030": "凸起/尖刺 Positives/spikes"}
+    confidence: high
+    source: "实际数据验证（历史探查；统计数字需实时查询）"
+
+  - name: scrap_desc
+    display_name: 报废原因描述
+    description: >
+      报废代码的中英文描述；无报废时为 NULL（实测 scrap_desc 有值时 scrap_code 必不为空格）。
+      ⚠ 全部描述是中文，LIKE 筛选必须写 N'%关键词%'（不加 N 返回 0 行）。
+    type: string
+    role: dimension
+    confidence: high
+    source: 实际数据验证
+
+  - name: user_id
+    display_name: 报工员工ID
+    description: "操作员工号。两种编号风格并存：字母工号（如 'YCAO8'）与纯数字工号（如 '152293417'），一律当字符串比较。"
+    type: string
+    role: dimension
+    confidence: high
+    source: "实际数据验证（历史探查；统计数字需实时查询）"
+
+  - name: machine
+    display_name: 设备编号
+    description: |
+      设备/机台编号，真实设备只有两种形态：'CS' 前缀（如 'CS25170'）或纯数字（如 '97120610003'）。
+      ⚠ 大量行不是设备：'N/A'（未使用设备）、' '（空白，多集中在 Knees _Capacity Proj 的 2000 灭菌工序）、'Reason for Cancellation' / '取消原因'（备注被误填）。
+      ⚠ 按设备统计（排名、分组、计数）必须用白名单正写法排除脏值：
+      WHERE [machine] LIKE 'CS%' OR [machine] LIKE '[0-9]%'。
+      否则 'N/A' 会排第一。注意这样统计到的只是“有设备的那些工序”的产量，不是全部产量。
+    type: string
+    role: dimension
+    dirty_values:
+      {"N/A": "未使用设备", " ": "空白（多在 Knees 2000 灭菌工序）", "Reason for Cancellation": "备注误填", "取消原因": "备注误填"}
+    confidence: high
+    source: "实际数据验证（历史探查；统计数字需实时查询）"
+
+  - name: Cancel
+    display_name: 取消标记（重复快照）
+    description: |
+      只有两种取值：' '（有效）和 'X'（重复快照）。
+      ⚠ 'X' 不是「取消作废」，而是同一次报工的重复快照：'X' 行几乎全部能在同 [WO]+[ops] 找到非 X 的孪生行（大多 Yield 完全相同）。
+      它不能当业务状态用，但做合计时必须用它去重——
+      产量、良率、报废、返工等指标一律带 WHERE [Cancel] <> 'X'，否则同一事件算两遍。
+      ⚠ 并列的还有 [machine] IN ('Reason for Cancellation', '取消原因') 的行，同样是重复快照的另一种标记，做合计时应一并排除。
+    type: string
+    role: status
+    enums:
+      {" ": "有效报工", "X": "同一次报工的重复快照"}
+    confidence: high
+    source: "实际数据验证（历史探查；统计数字需实时查询）"
+
+  - name: work_center
+    display_name: 工作中心
+    description: "工作中心代码（如 H131 / G061 / X001）。一个 Cell 下有多个工作中心"
+    type: string
+    role: dimension
+    confidence: high
+    source: "实际数据验证（历史探查；统计数字需实时查询）"
+
+  - name: Cost_center
+    display_name: 成本中心
+    description: |
+      成本中心代码，与 Cell 严格一一对应（双向都是每边恰好 1 个）：
+      Porocoat=K8161、Clean & Package=K8200、Knee-Femur=K8180、Knees _Capacity Proj=K8111、
+      Knee- Ti Tray=K8182、Heads/Shoulder=K8175、HA Coating=K8206、Trial/Plastic=K8170、
+      Trauma/Spine=K8165、Shell=K8162、Hip Stems=K8160、Anodize=K8205。
+      问哪个都等价。
+    type: string
+    role: dimension
+    confidence: high
+    source: "实际数据验证（历史探查；统计数字需实时查询）"
+
+  - name: Cell
+    display_name: 生产单元/车间
+    description: |
+      生产单元名称。这是最常用的车间级分析维度，与 Cost_center 严格一一对应。
+      ⚠ 每个工单通常跨多个车间，所以按车间汇总的产量是“该车间各工单的工序产出”，
+      不是“整个工单的产量”——两者不可比。
+      ⚠ DPS_Consumables 的成本中心只有少数属于这些车间（K8111 Knees 除外），
+      按车间算耗材必须显式映射，不能直接 GROUP BY 耗材的 Cost center。
+    type: string
+    role: dimension
+    enums:
+      {"Porocoat": "多孔涂层", "Clean & Package": "洁净包装", "Knee-Femur": "膝-股骨", "Knees _Capacity Proj": "膝-产能项目", "Knee- Ti Tray": "膝-Ti 托", "Heads/Shoulder": "头/肩", "Trial/Plastic": "试制/塑料", "HA Coating": "HA 涂层", "Hip Stems": "髋柄", "Shell": "髋臼杯", "Trauma/Spine": "创伤/脊柱", "Anodize": "阳极氧化"}
+    confidence: high
+    source: "实际数据验证（历史探查；统计数字需实时查询）"
+
+  - name: partial_confirm
+    display_name: 分次报工标记
+    description: |
+      'Y' = 分次报工行，'N' = 完整报工行。
+      ⚠ 它不是「这道工序是整批报工还是分次报工」的干净标志：同一工序经常 'N' 行和 'Y' 行并存；
+      'N' 行和 'Y' 行都有大量 Yield=0 的行，多为收尾/占位行。
+      所以不要用它单独判断工序是否拆分，也不要据此过滤；汇总产量直接 SUM 即可。
+      判断是否分次报工看同一个 (WO, ops) 是否有多个不同的报工时间段。
+    type: string
+    role: status
+    enums:
+      {"N": "完整报工", "Y": "分次报工"}
+    confidence: high
+    source: "实际数据验证（历史探查；统计数字需实时查询）"
+
+  - name: Startdttm
+    display_name: 报工开始时间
+    description: >
+      该次报工的开始时间戳（datetime，北京时间）。
+      ⚠ 服务器时钟是 UTC（GETDATE() 返回 UTC，比北京时间慢 8 小时）。
+      所有相对时间条件必须先把「今天」换成北京时间：
+      今天 = CAST(DATEADD(HOUR, 8, GETDATE()) AS date)，或直接用代码预计算好的绝对区间。
+      按时间分析产量、筛选历史工单都用本列；明确问"报工完成时间"时才用 Enddttm。
+    type: datetime
+    role: time
+    confidence: high
+    source: 实际数据验证
+
+  - name: Enddttm
+    display_name: 报工结束时间
+    description: |
+      该次报工的结束时间戳（datetime，北京时间）。
+      可计算工序停留时长 = DATEDIFF(MINUTE, Startdttm, Enddttm)。
+      ⚠ 算时长必须先排除灭菌工序 [ops] = '2000'：它的开始时间常写成当天零点，会把平均时长和最大值显著抬高。
+      ⚠ 某道工序完成报工不等于整个工单/批次已完工。
+    type: datetime
+    role: time
+    confidence: high
+    source: "实际数据验证（历史探查；统计数字需实时查询）"

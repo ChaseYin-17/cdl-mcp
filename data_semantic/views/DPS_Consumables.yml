@@ -1,0 +1,186 @@
+view: DPS_Consumables
+display_name: 耗材领用数据
+description: |
+  每行 = 一笔耗材/物料领用或退库记录（SAP 物料凭证行）。
+  用于分析耗材成本、按成本中心/物料/年度汇总消耗。
+  ⚠ 本视图只回答耗材、消耗品、辅料的领用与退料，不包含成品/半成品/生产原材料，
+  也不代表工单产量。它是独立业务域，不与其他视图 JOIN。
+  ⚠ 数量与金额通常领用为负、退料为正；可能存在极少量 Amount LC = -0.0 的边界行，判断领用/退料请用 MvT，不要用 Amount LC 符号。
+grain: 每行一笔物料凭证行
+owner: 财务/供应链
+source_note: "口径基于历史生产库探查（2026-12-07）；行数、枚举分布和日期范围会随数据变化，必须实时查询（2026-12-25 复核）"
+row_count_at_probe: 152126
+time_range_at_probe: "2021-01-05 ~ 2026-12-03（按 Posting date；探查快照，会变化）"
+
+columns:
+  - name: Plant
+    display_name: 工厂代码
+    description: 工厂代码，当前只有 CN10
+    type: string
+    role: dimension
+    confidence: high
+    source: 实际数据验证
+
+  - name: FY
+    display_name: 财年
+    description: |
+      财年字符串 '2021'–'2026'，与 Posting date 的日历年一致。
+      跨年月份请用 Posting date 过滤，不要用 FY。
+    type: string
+    role: dimension
+    enums:
+      {"2021": "2021 财年", "2022": "2022 财年", "2023": "2023 财年", "2024": "2024 财年", "2025": "2025 财年", "2026": "2026 财年"}
+    confidence: high
+    source: 实际数据验证
+
+  - name: "Cost center"
+    display_name: 成本中心
+    description: |
+      K 编码，注意与报工视图的 Cost_center 列名不同（此处带空格）。
+      ⚠⚠ 只有少数成本中心属于报工视图的生产车间
+      （K8161 Porocoat / K8200 Clean & Package / K8180 Knee-Femur / K8160 Hip Stems / K8182 Knee- Ti Tray / K8175 Heads/Shoulder / K8206 HA Coating / K8170 Trial/Plastic / K8165 Trauma/Spine / K8162 Shell / K8205 Anodize），其余是辅助/共用部门
+      （如 K8750 / K8130 / K8027 / K8600）。
+      所以“按车间算耗材成本”必须先做这些成本中心编码的映射，不能直接 GROUP BY 本列——
+      直接分组会把辅助部门当车间混进结果。报工的 K8111（Knees _Capacity Proj）在本视图可能没有对应记录，需按实际数据核对。
+    type: string
+    role: dimension
+    confidence: high
+    source: "实际数据验证（历史探查；统计数字需实时查询）"
+
+  - name: Material
+    display_name: 耗材编码
+    description: |
+      耗材物料编码。只有 MSC 和 MSM 两族前缀。
+      它是耗材编码，不是成品/半成品/生产原材料，也不是报工视图的 Product 料号。
+      ⚠ 不能因为问的是“耗材”就隐含限定 MSC 前缀。
+    type: string
+    role: dimension
+    confidence: high
+    source: "实际数据验证（历史探查；统计数字需实时查询）"
+
+  - name: "Material description"
+    display_name: 耗材描述
+    description: |
+      物料的中英文混排描述（如 'SAFETY SHOE 42#'、'D6 R0.5 End mill - Finish'）。
+      同一描述可能对应多个编码。
+      ⚠ 仅当问题明确要求耗材描述/名称包含某关键词时才用 LIKE；
+      不能因为问题里出现“耗材”“辅料”这类业务域称呼就给本列加筛选条件。
+      中文关键词必须写 N'%关键词%'（不加 N 返回 0 行）。
+    type: string
+    role: dimension
+    confidence: high
+    source: 实际数据验证
+
+  - name: Quantity
+    display_name: 领退数量
+    description: >
+      float 类型，聚合前无需 CAST。
+      符号约定：领用为负、退料为正。净领用数量用 -SUM([Quantity])，
+      不要直接把 SUM([Quantity]) 当领用量（领用和退料会互相抵消）。
+      单位见 BUn 字段；跨物料求和无业务意义。
+    type: decimal
+    role: measure
+    sign_convention: 领用为负/退料为正
+    value_range: -63000 ~ 5000
+    confidence: high
+    source: "实际数据验证（历史探查；统计数字需实时查询）"
+
+  - name: BUn
+    display_name: 计量单位
+    description: |
+      单位如 EA / PAA / KG / L / BAG / RO / BOT / KAN / KAR / LB / GLL / BUC / DR / CS / M / ST。
+      通常每个 Material 只有一个单位，但不同耗材单位不同，
+      跨耗材汇总数量前必须同时按 BUn 分组，否则数字没有意义。
+    type: string
+    role: dimension
+    confidence: high
+    source: "实际数据验证（历史探查；统计数字需实时查询）"
+
+  - name: "Amount LC"
+    display_name: 领退金额（本币）
+    description: |
+      float 类型。符号与 Quantity 一致：领用为负、退料为正。
+      净领用金额用 -SUM([Amount LC])；
+      领用总额用 SUM(ABS([Amount LC])) WHERE MvT='201'。
+      ⚠ 可能存在极少量 -0.0 边界行，判断领用/退料请用 MvT。
+      金额是累计值，必须按当前数据现算，不要引用任何历史实测数字。
+    type: decimal
+    role: measure
+    sign_convention: 领用为负/退料为正
+    value_range: -633646 ~ 630478
+    confidence: high
+    source: "实际数据验证（历史探查；统计数字需实时查询）"
+
+  - name: Batch
+    display_name: 耗材批次
+    description: |
+      耗材批次号。⚠ 大多数是单个空格 ' '，非空时是耗材批次（如 'D220012502'）。
+      不是工单批次，不能替代报工视图的 Batch，也不要按它分组统计工单。
+    type: string
+    role: dimension
+    confidence: high
+    source: "实际数据验证（历史探查；统计数字需实时查询）"
+
+  - name: MvT
+    display_name: 移动类型
+    description: "SAP 移动类型代码。201 = 成本中心领用（负），202 = 成本中心退料（正）"
+    type: string
+    role: status
+    enums:
+      {"201": "成本中心领用", "202": "成本中心退料"}
+    confidence: high
+    source: 实际数据验证
+
+  - name: "Movement Type"
+    display_name: 移动类型描述
+    description: MvT 的英文描述（与 MvT 一一对应）
+    type: string
+    role: status
+    enums:
+      "GI for cost center": 成本中心领用
+      "RE for cost center": 成本中心退料
+    confidence: high
+    source: 实际数据验证
+
+  - name: "Posting date"
+    display_name: 过账日期
+    description: |
+      财务过账日期（date 类型，可直接比较、排序、按自然月汇总）。
+      按时间分析耗材用这个字段。
+      ⚠ 服务器时钟是 UTC，比较“今天”要先用 DATEADD(HOUR, 8, GETDATE())。
+    type: date
+    role: time
+    confidence: high
+    source: 实际数据验证
+
+  - name: Reference
+    display_name: 参考单据
+    description: |
+      参考凭证号（领用单号等）。
+      ⚠ 大量是单个空格 ' '，其余格式很杂
+      （如 'COM2026110315' / '29-APR-2026' / 'TI TRAY44572'），不要当成可靠的单号格式去解析。
+    type: string
+    role: dimension
+    confidence: high
+    source: "实际数据验证（历史探查；统计数字需实时查询）"
+
+  - name: "Mat. Doc."
+    display_name: 物料凭证号
+    description: |
+      SAP 物料凭证号。同一凭证下可以有多行耗材，
+      按凭证计数会低估明细行数。
+    type: string
+    role: key
+    confidence: high
+    source: "实际数据验证（历史探查；统计数字需实时查询）"
+
+  - name: Parameter_key
+    display_name: 过账日期时间戳（Posting date 的副本）
+    description: |
+      与 Posting date 同值的 datetime 副本。
+      推测为报表/SSAS 参数列。分析时请用 Posting date，不要用本列分组或去重
+      （datetime 精度会把它拆成多个值）。
+    type: datetime
+    role: dimension
+    confidence: high
+    source: "实际数据验证（历史探查；统计数字需实时查询）"
